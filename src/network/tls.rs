@@ -47,8 +47,11 @@ pub struct TlsConnection {
 #[derive(Clone, Debug)]
 pub struct TlsConnectionOptions {
     pub broker_options: Vec<BrokerAddress>,
-    pub key: PathBuf,
-    pub cert: PathBuf,
+    /// Client certificate key + cert for mTLS. Leave both `None` for
+    /// server-only TLS (e.g. SASL_SSL, where the client authenticates via
+    /// SASL rather than a client certificate).
+    pub key: Option<PathBuf>,
+    pub cert: Option<PathBuf>,
     pub cafile: Option<PathBuf>,
 }
 
@@ -88,18 +91,26 @@ impl TlsConnection {
                 .unwrap();
 
             tracing::debug!("Connecting to {}", broker_option.host);
-            let certs = load_certs(&options.cert).map_err(|e| Error::IoError(e.kind()))?;
-            let key = load_keys(&options.key).map_err(|e| Error::IoError(e.kind()))?;
-            tracing::debug!("keys ready");
 
             match TcpStream::connect(addr).await {
                 Ok(s) => {
                     tracing::debug!("connected on tcp");
 
-                    let config = rustls::ClientConfig::builder()
-                        .with_root_certificates(root_cert_store)
-                        .with_client_auth_cert(certs, key)
-                        .unwrap();
+                    let builder = rustls::ClientConfig::builder()
+                        .with_root_certificates(root_cert_store.clone());
+                    // Use a client certificate when both cert and key are
+                    // provided (mTLS); otherwise use server-only TLS, where the
+                    // client authenticates by another means (e.g. SASL).
+                    let config = match (&options.cert, &options.key) {
+                        (Some(cert), Some(key)) => {
+                            let certs = load_certs(cert).map_err(|e| Error::IoError(e.kind()))?;
+                            let key = load_keys(key).map_err(|e| Error::IoError(e.kind()))?;
+                            builder
+                                .with_client_auth_cert(certs, key)
+                                .map_err(|_| Error::IoError(ErrorKind::InvalidInput))?
+                        }
+                        _ => builder.with_no_client_auth(),
+                    };
 
                     let connector = TlsConnector::from(Arc::new(config));
                     tracing::debug!("tls connected");
